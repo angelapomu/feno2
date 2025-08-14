@@ -1,0 +1,14 @@
+langchain
+langchain-openai
+langchain-community
+fastapi
+uvicorn
+python-dotenv
+tiktoken
+dashscope
+# 我们不再使用 ChromaDB
+# chromadb
+
+# !!! 新增：使用 FAISS 向量数据库 !!!
+# faiss-cpu 是 CPU 版本，兼容性好
+faiss-cpu
