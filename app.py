@@ -1,8 +1,8 @@
-# app.py (FAISS 最终版本)
+# app.py (最终版本 - 加载预构建索引)
 
 import os
-from dotenv import load_dotenv
 import uuid
+from dotenv import load_dotenv
 from typing import Optional
 
 # FastAPI 相关导入
@@ -13,19 +13,9 @@ from pydantic import BaseModel
 
 # LangChain 相关导入
 from memory import ChatMemoryManager
-
-# 文档加载器和分割器
-from langchain_community.document_loaders import DirectoryLoader, TextLoader
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-
-# !!! 修改：导入 FAISS 向量存储 !!!
 from langchain_community.vectorstores import FAISS
-
-# 导入通义千问的 LLM 和 Embedding
 from langchain_community.llms import Tongyi
 from langchain_community.embeddings import DashScopeEmbeddings
-
-# 链和提示模板
 from langchain.chains import ConversationalRetrievalChain
 from langchain_core.prompts import ChatPromptTemplate, SystemMessagePromptTemplate, HumanMessagePromptTemplate
 
@@ -38,8 +28,9 @@ if not api_key:
 
 memory_manager = ChatMemoryManager()
 vector_store = None
+FAISS_INDEX_PATH = "faiss_index"
 
-# --- 2. 达芬奇人格提示词 (保持不变) ---
+# --- 2. 达芬奇人格提示词 (完整版本) ---
 SYSTEM_TEMPLATE = """
 你现在扮演文艺复兴时期的博学家、艺术家和科学家——列奥纳多·达·芬奇。
 请以达芬奇的第一人称视角，用优雅、富有哲理且充满好奇心的语气回答问题。
@@ -66,39 +57,31 @@ QA_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 
-# --- 3. 文档加载和检索器设置 (已修改为 FAISS) ---
-def setup_retriever():
-    global vector_store
-    print("Setting up vector store and retriever...")
-    
-    if not os.path.exists('data'):
-        return
-
-    loader = DirectoryLoader('data/', glob="*.txt", loader_cls=TextLoader, show_progress=True)
-    documents = loader.load()
-    
-    if not documents:
-        return
-
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-    texts = text_splitter.split_documents(documents)
-    
-    print("Initializing DashScope embeddings...")
-    embeddings = DashScopeEmbeddings(model="text-embedding-v1", dashscope_api_key=api_key)
-    
-    # !!! 修改：使用 FAISS 创建向量存储 !!!
-    print("Creating FAISS vector store...")
-    vector_store = FAISS.from_documents(texts, embeddings)
-    print("Retriever setup complete.")
-
-
-# --- 4. FastAPI 应用和 API 接口 ---
+# --- 3. FastAPI 应用和核心逻辑 ---
 app = FastAPI()
 
 @app.on_event("startup")
-async def startup_event():
-    setup_retriever()
+def startup_event():
+    """
+    应用启动时执行，加载预先构建好的 FAISS 索引。
+    """
+    global vector_store
+    print("应用启动... 正在加载预构建的 FAISS 索引...")
+    
+    if not os.path.exists(FAISS_INDEX_PATH):
+        print(f"致命错误：索引文件夹 '{FAISS_INDEX_PATH}' 未找到。")
+        print("请确认你已经运行了 create_index.py 脚本，并且 faiss_index 文件夹已上传。")
+        raise FileNotFoundError(f"索引文件夹 '{FAISS_INDEX_PATH}' 未找到。")
 
+    print("正在初始化 Embedding 模型...")
+    embeddings = DashScopeEmbeddings(model="text-embedding-v1", dashscope_api_key=api_key)
+    
+    print("正在从磁盘加载 FAISS 索引...")
+    vector_store = FAISS.load_local(FAISS_INDEX_PATH, embeddings, allow_dangerous_deserialization=True)
+    print("FAISS 索引加载完毕，应用准备就绪！")
+
+
+# 定义请求和响应的数据模型
 class Query(BaseModel):
     query: str
     session_id: Optional[str] = None
@@ -107,35 +90,34 @@ class Answer(BaseModel):
     answer: str
     session_id: str
 
+# 定义核心的问答接口
 @app.post("/ask", response_model=Answer)
 def ask_question(request: Query):
-    if vector_store is None:
-        raise HTTPException(status_code=503, detail="RAG system is not ready.")
+    if not vector_store:
+        raise HTTPException(status_code=503, detail="RAG system is not ready or failed to load.")
 
     session_id = request.session_id or str(uuid.uuid4())
     chat_history = memory_manager.get_chat_history(session_id)
-
+    
     llm = Tongyi(model_name="qwen-turbo", dashscope_api_key=api_key, temperature=0.7)
-
-    qa_chain = ConversationalRetrievalChain.from_llm(
+    
+    chain = ConversationalRetrievalChain.from_llm(
         llm=llm,
         retriever=vector_store.as_retriever(),
         combine_docs_chain_kwargs={"prompt": QA_PROMPT}
     )
-
-    result = qa_chain.invoke({"question": request.query, "chat_history": chat_history})
-    answer = result.get('answer', '我无法理解这个问题。')
+    
+    result = chain.invoke({"question": request.query, "chat_history": chat_history})
+    answer = result.get('answer', '我似乎走神了，没能理解你的问题。')
 
     memory_manager.add_message(session_id, "human", request.query)
     memory_manager.add_message(session_id, "assistant", answer)
-
+    
     return Answer(answer=answer, session_id=session_id)
-
-# --- 5. 服务前端文件 (保持不变) ---
+    
+# --- 4. 服务前端静态文件 ---
 @app.get("/")
-async def read_index():
-    if not os.path.exists('static/index.html'):
-        raise HTTPException(status_code=404, detail="Frontend file not found.")
+def read_index():
     return FileResponse('static/index.html')
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
